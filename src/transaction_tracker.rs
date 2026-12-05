@@ -642,6 +642,21 @@ impl TransactionTracker {
             .copied()
     }
 
+    // SYSTEM_FREED_TABLE entries below the returned id may be freed by a durable
+    // commit of `committing`. They hold system-tree pages, which no read transaction or savepoint
+    // references (a reader holds only the user root; savepoint restore rolls the system tree
+    // forward), and a commit without quick repair frees them as soon as it is durable. With quick
+    // repair they are recorded instead and must stay allocated only while a crash could fall back
+    // to a commit whose tree still names them: the durable ancestor of the pending non-durable
+    // commits, whose records name pages of that ancestor. Records up to that ancestor, or below
+    // `committing` without pending non-durable commits, name only pages of superseded trees. With
+    // no live reader this is the horizon that durable commits already use.
+    pub(crate) fn system_horizon(&self, committing: TransactionId) -> TransactionId {
+        let state = self.state.lock().unwrap();
+        let ancestor = state.pending_non_durable_commits.values().min().copied();
+        ancestor.map_or(committing, |x| x.next())
+    }
+
     // Returns the transaction id of the oldest non-durable transaction which has not been processed
     // for freeing, which has live read transactions
     pub(crate) fn oldest_live_read_nondurable_transaction(&self) -> Option<TransactionId> {
