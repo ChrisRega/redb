@@ -59,6 +59,8 @@ pub(crate) const DATA_ALLOCATED_TABLE: SystemTableDefinition<
 // root as of the given transaction.
 pub(crate) const DATA_FREED_TABLE: SystemTableDefinition<TransactionIdWithPagination, PageList> =
     SystemTableDefinition::new("data_pages_unreachable");
+const MAX_FREED_PAGES_RECLAIMED_PER_COMMIT: usize = 4096;
+
 // Pages in the system tree that are in the pending free state: i.e., they are unreachable from the
 // root as of the given transaction.
 pub(crate) const SYSTEM_FREED_TABLE: SystemTableDefinition<TransactionIdWithPagination, PageList> =
@@ -2109,6 +2111,7 @@ impl WriteTransaction {
         let mut freed_any = false;
         let (system_root, stored_system_freed_pages, extracted_data_transactions) = {
             let mut system_tables = self.system_tables.lock().unwrap();
+            let free_until = Self::bounded_free_until(&mut system_tables, free_until)?;
             let system_freed_pages = system_tables.system_freed_pages();
             let extracted_data_transactions = Self::extract_freed_pages(
                 &mut system_tables,
@@ -2322,6 +2325,42 @@ impl WriteTransaction {
         Ok((progress, stuck_order))
     }
 
+    // Lower `free_until` so that the DATA_FREED_TABLE entries below it hold
+    // about MAX_FREED_PAGES_RECLAIMED_PER_COMMIT pages. It stops at a transaction boundary, so
+    // every transaction below the returned horizon is extracted completely (the tracker marks
+    // whole transactions processed), and it always admits the oldest pending transaction, so a
+    // backlog shrinks with every commit. Never raises the horizon.
+    fn bounded_free_until(
+        system_tables: &mut SystemNamespace,
+        free_until: TransactionId,
+    ) -> Result<TransactionId> {
+        if system_tables
+            .get_system_table_root(DATA_FREED_TABLE)?
+            .is_none()
+        {
+            return Ok(free_until);
+        }
+        let freed = system_tables.open_system_table(DATA_FREED_TABLE)?;
+        let end = TransactionIdWithPagination {
+            transaction_id: free_until.raw_id(),
+            pagination_id: 0,
+        };
+        let mut pages = 0usize;
+        let mut current = None;
+        for entry in freed.range(..end)? {
+            let (key, page_list) = entry?;
+            let transaction_id = key.value().transaction_id;
+            if current != Some(transaction_id) {
+                if pages >= MAX_FREED_PAGES_RECLAIMED_PER_COMMIT {
+                    return Ok(TransactionId::new(transaction_id));
+                }
+                current = Some(transaction_id);
+            }
+            pages += page_list.value().pages()?.len();
+        }
+        Ok(free_until)
+    }
+
     // NOTE: must be called before store_system_freed_pages() during commit, since this can create
     // more pages freed by the current transaction
     fn process_freed_pages(&mut self, free_until: TransactionId) -> Result {
@@ -2330,16 +2369,15 @@ impl WriteTransaction {
 
         let page_allocator = self.page_allocator();
         let mut free_page = |page| {
-            // These pages cannot be unpersisted: free_until is bounded by
-            // oldest_local_referenced_transaction, which pins back to the durable_ancestor of every
-            // pending non-durable commit (see register_non_durable_commit). As a result, no entry
-            // whose pages are still unpersisted is eligible for processing here.
+            // Both reclamation horizons protect the durable ancestor of pending
+            // non-durable commits, so no unpersisted page is eligible here.
             debug_assert!(!self.mem.unpersisted(page));
             page_allocator.free(page, &PageTracker::ignore());
         };
 
         let extracted_transactions = {
             let mut system_tables = self.system_tables.lock().unwrap();
+            let free_until = Self::bounded_free_until(&mut system_tables, free_until)?;
             let mut extracted_transactions = Self::extract_freed_pages(
                 &mut system_tables,
                 DATA_FREED_TABLE,
@@ -2349,7 +2387,7 @@ impl WriteTransaction {
             extracted_transactions.extend(Self::extract_freed_pages(
                 &mut system_tables,
                 SYSTEM_FREED_TABLE,
-                free_until,
+                self.transaction_tracker.system_horizon(self.transaction_id),
                 &mut free_page,
             )?);
             extracted_transactions
