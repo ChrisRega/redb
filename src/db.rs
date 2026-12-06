@@ -1106,7 +1106,17 @@ impl Database {
                 // The rebuild above reclaimed any leaked pages, so the close may record a
                 // clean shutdown again
                 self.mem.clear_needs_repair();
-                return Ok(live_allocator_clean && durable_clean);
+                let clean = live_allocator_clean && durable_clean;
+                // A repair ends with a commit recording the allocator state, as below
+                if !clean {
+                    ensure_allocator_state_table_and_trim(
+                        &self.transaction_tracker,
+                        &self.mem,
+                        Some(writer_lock),
+                        None,
+                    )?;
+                }
+                return Ok(clean);
             }
             // The live tree is corrupt (or the file size changed), so the reload rolls the commit
             // back -- not clean, even if the durable state it falls back to is intact.
@@ -1191,9 +1201,9 @@ impl Database {
                 Some(writer_lock),
             )?;
         }
-        // In multi-writer mode a repair ends with a commit recording the allocator state, as the
-        // open's does; after the savepoints are held, since a commit frees what nothing pins
-        if !was_clean && self.mem.concurrency_mode().is_multi_writer() {
+        // A repair ends with a commit recording the allocator state, as the open's does, in every
+        // mode; after the savepoints are held, since a commit frees what nothing pins
+        if !was_clean {
             ensure_allocator_state_table_and_trim(
                 &self.transaction_tracker,
                 &self.mem,
@@ -1879,9 +1889,10 @@ impl Database {
 
         // Restore the tracker state for any persistent savepoints
         Self::sync_persistent_savepoints(&transaction_tracker, &mem, writer_lock.as_ref())?;
-        // In multi-writer mode a repair ends with a commit recording the allocator state, as
-        // compaction and the integrity check do, so that the next open, in any process, loads it
-        if repaired && concurrency_mode.is_multi_writer() {
+        // A repair ends with a commit recording the allocator state, as the close does, so that
+        // the next open, in any process, loads it. In every mode: a crash before the next
+        // recording commit or the close would otherwise repair again
+        if repaired {
             ensure_allocator_state_table_and_trim(
                 &transaction_tracker,
                 &mem,
@@ -2132,9 +2143,10 @@ fn begin_write_holding(
 }
 
 // Records the allocator state in a commit that also trims the file: the close's last commit,
-// compaction's, and the one ending a repair in the open or the integrity check. Not for a state
-// that needs repair: a transaction dropped while a panic unwound leaked its pages, and recording
-// that state would make the leak permanent, where the next open's rebuild reclaims it.
+// compaction's in multi-writer mode, and the one ending a repair in the open or the integrity
+// check. Not for a state that needs repair: a transaction dropped while a panic unwound leaked
+// its pages, and recording that state would make the leak permanent, where the next open's
+// rebuild reclaims it.
 // `writer_lock` and `header_lock` are the ones the caller lends, when it holds them; nothing is
 // waiting on the write slot in any of these cases
 fn ensure_allocator_state_table_and_trim(
@@ -3224,29 +3236,82 @@ mod writer_byte_test {
         );
     }
 
-    /// A multi-writer repair ends with a commit recording the allocator state it rebuilt, for
-    /// the next open to load
+    /// A repair, in every mode, ends with a commit recording the allocator state it rebuilt, for
+    /// the next open to load, even if the process crashes before it commits or closes
     #[test]
-    fn a_multi_writer_repair_records_the_allocator_state() {
-        let tmpfile = crate::create_tempfile();
-        let db = create(tmpfile.path(), ConcurrencyMode::MultiWriter);
-        // A commit that records no allocator state, closed without the shutdown header that
-        // would record one, leaves the next open a repair
-        let mut write = db.begin_write().unwrap();
-        write.skip_allocator_state_record();
-        write.open_table(TABLE).unwrap().insert(0, 0).unwrap();
-        write.commit().unwrap();
-        let mem = db.mem.clone();
-        std::mem::forget(db);
-        assert!(Database::get_allocator_state_table(&mem).unwrap().is_none());
-        mem.close(None).unwrap();
+    fn a_repair_records_the_allocator_state() {
+        for mode in [
+            ConcurrencyMode::ExclusiveWriter,
+            ConcurrencyMode::SingleWriter,
+            ConcurrencyMode::MultiWriter,
+        ] {
+            let tmpfile = crate::create_tempfile();
+            let db = create(tmpfile.path(), mode);
+            // A commit that records no allocator state, closed without the shutdown header that
+            // would record one, leaves the next open a repair
+            let mut write = db.begin_write().unwrap();
+            write.skip_allocator_state_record();
+            write.open_table(TABLE).unwrap().insert(0, 0).unwrap();
+            write.commit().unwrap();
+            let mem = db.mem.clone();
+            std::mem::forget(db);
+            assert!(Database::get_allocator_state_table(&mem).unwrap().is_none());
+            mem.close(None).unwrap();
 
-        let repaired = create(tmpfile.path(), ConcurrencyMode::MultiWriter);
-        assert!(
-            Database::get_allocator_state_table(&repaired.mem)
-                .unwrap()
-                .is_some()
-        );
+            let repaired = create(tmpfile.path(), mode);
+            assert!(
+                Database::get_allocator_state_table(&repaired.mem)
+                    .unwrap()
+                    .is_some(),
+                "{mode:?}"
+            );
+        }
+    }
+
+    /// A `check_integrity()` that repairs ends, in every mode, with a commit recording the
+    /// allocator state it rebuilt, for the next open to load even after a crash
+    #[cfg(panic = "unwind")]
+    #[test]
+    fn an_integrity_check_repair_records_the_allocator_state() {
+        for mode in [
+            ConcurrencyMode::ExclusiveWriter,
+            ConcurrencyMode::SingleWriter,
+            ConcurrencyMode::MultiWriter,
+        ] {
+            // In exclusive mode the second commit leaves the non-durable commit that frees what it
+            // replaced, which the check promotes rather than reloads; the shared modes make that
+            // commit durable
+            for commits in [1, 2] {
+                let tmpfile = crate::create_tempfile();
+                let mut db = create(tmpfile.path(), mode);
+                for key in 0..commits {
+                    let mut write = db.begin_write().unwrap();
+                    write.set_quick_repair(true);
+                    write.open_table(TABLE).unwrap().insert(key, key).unwrap();
+                    write.commit().unwrap();
+                }
+                assert_eq!(
+                    db.mem.pending_non_durable_commit(),
+                    commits == 2 && !mode.is_multi_process_writable(),
+                    "{mode:?}"
+                );
+                // A transaction dropped while a panic unwinds leaks its pages, so the check repairs
+                let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let write = db.begin_write().unwrap();
+                    write.open_table(TABLE).unwrap().insert(1, 1).unwrap();
+                    panic!("simulated panic with a live write transaction");
+                }));
+                assert!(panicked.is_err());
+
+                assert!(!db.check_integrity().unwrap(), "{mode:?}");
+                assert!(
+                    Database::get_allocator_state_table(&db.mem)
+                        .unwrap()
+                        .is_some(),
+                    "{mode:?}, {commits} commits"
+                );
+            }
+        }
     }
 
     /// A database nothing has been committed to needs no repair in any process: each open loads
