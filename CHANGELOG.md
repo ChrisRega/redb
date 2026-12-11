@@ -1,5 +1,10 @@
 # redb - Changelog
 
+## 5.0.2 - 2026-XX-XX
+* Fix an issue in `ExclusiveWriter` and `SingleWriter` mode where a crash after an open, or a call to
+  `check_integrity()`, that repaired the database, before a commit with quick-repair enabled or a clean
+  close, caused the next open to perform a full repair again.
+
 ## 5.0.1 - 2026-12-02
 * Change `Builder::set_check_integrity_on_open()` to apply to read-only opens (i.e. `open_read_only()`
   and `open_read_only_with_backend()`). They now fail with `StorageError::Corrupted` if the file
