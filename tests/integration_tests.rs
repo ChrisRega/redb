@@ -1180,6 +1180,44 @@ fn page_reuse_after_unclean_reopen() {
     test_page_reuse_after_unclean_reopen(true);
 }
 
+// A crash right after a repair, before any commit records the allocator state, must not leave
+// the next open another full repair
+#[test]
+fn crash_after_repair_does_not_repair_again() {
+    let backend = SharedInMemoryBackend::default();
+    let db = Database::builder()
+        .create_with_backend(backend.clone())
+        .unwrap();
+    // Without quick-repair, the commit records no allocator state
+    let txn = db.begin_write().unwrap();
+    {
+        let mut table = txn.open_table(U64_TABLE).unwrap();
+        table.insert(0, 0).unwrap();
+    }
+    txn.commit().unwrap();
+    std::mem::forget(db);
+
+    let repaired = Arc::new(AtomicBool::new(false));
+    let flag = repaired.clone();
+    let db = Database::builder()
+        .set_repair_callback(move |_| flag.store(true, Ordering::SeqCst))
+        .create_with_backend(backend.clone())
+        .unwrap();
+    assert!(repaired.load(Ordering::SeqCst));
+    std::mem::forget(db);
+
+    let mut db = Database::builder()
+        .set_repair_callback(|session| session.abort())
+        .create_with_backend(backend)
+        .unwrap();
+    {
+        let txn = db.begin_read().unwrap();
+        let table = txn.open_table(U64_TABLE).unwrap();
+        assert_eq!(0, table.get(&0).unwrap().unwrap().value());
+    }
+    assert!(db.check_integrity().unwrap());
+}
+
 // stats() used to walk an open table's staged root, whose pages the reopened handle may
 // have freed for reuse: garbage statistics, or an assertion failure with debug_assertions
 #[test]
